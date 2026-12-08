@@ -193,7 +193,13 @@ def metrics(ds, vdir, tdir, report, size, mode, vdt, vqs, vzp, tdt, tqs, tzp):
 
     # Offset sign convention is undocumented; keep the one closest to fp32.
     G, vzp = max(((vis(z), z) for z in {vzp, -vzp}), key=lambda t: float((t[0] * Gr).sum(1).mean()))
-    T, tzp = max(((txt_(z), z) for z in {tzp, -tzp}), key=lambda t: float((t[0] * Tr).sum(1).mean()))
+    # Text output is a LayerNorm without affine, so every row has mean 0 in fp32.
+    # Pick the zero-point sign that makes the dequantized rows zero-mean. Do not
+    # compare against fp32: a broken EOT row would make that test meaningless.
+    def row_mean(z):
+        return abs(float(np.mean([dequant(r, tdt, tqs, z).reshape(L, D).mean(1).mean() for r in traw])))
+    tzp = min({tzp, -tzp}, key=row_mean)
+    T = txt_(tzp)
     cv, ct = (G * Gr).sum(1), (T * Tr).sum(1)
     text_diag(ds, traw, tdt, tqs, tzp, L, off, eot, Wp, b, Tr)
     out = [f'combo=vision_{size}_text_{mode}']
@@ -211,12 +217,69 @@ def metrics(ds, vdir, tdir, report, size, mode, vdt, vqs, vzp, tdt, tqs, tzp):
     Path(report).write_text(txt)
 
 
+def layers(ds, log, count, specs):
+    # Layer-by-layer EOT comparison for the multi-output "layertap" text DVM.
+    # The DVM has 20 outputs: output 0 = final hidden, outputs 1..19 = residual stream
+    # after embeddings and after attention / MLP of each block (see ref/text_layertap_names.txt).
+    # specs = comma list "dtype:qscale:zp" per output, in output order (from the PARAM probe).
+    ds = Path(ds)
+    R = np.load(ds / 'ref' / 'text_layertap_fp32.npy')  # [N, T, 3(eot, eot-1, row0), D]
+    names = [l.split('\t')[1] for l in (ds / 'ref' / 'text_layertap_names.txt').read_text().splitlines()]
+    eot = np.load(ds / 'text' / 'eot_index.npy') - 1
+    sp = [s.split(':') for s in specs.split(',')]
+    txt = Path(log).read_text(errors='replace')
+    n, T = min(int(count), R.shape[0]), R.shape[1]
+    res = np.full((n, T, 3), np.nan)
+    # Single pass over the log: collect base64 payload per (input, output) block.
+    blocks, cur, buf = {}, None, []
+    for line in txt.splitlines():
+        ms = re.match(r'^=== OUTPUT_(\d+)_(\d+)_START', line)
+        if ms:
+            cur, buf = (int(ms.group(1)), int(ms.group(2))), []
+        elif cur is not None and line.startswith('=== OUTPUT_') and line.endswith('_END ==='):
+            blocks[cur], cur = ''.join(buf), None
+        elif cur is not None:
+            buf.append(line.strip())
+    print(f'layertap blocks parsed: {len(blocks)} (expected {n * T})')
+    for k in range(n):
+        for t in range(T):
+            if (k, t) not in blocks:
+                continue
+            dt, qs, zp = sp[t] if t < len(sp) else sp[-1]
+            h = dequant(base64.b64decode(blocks[(k, t)]), dt, float(qs), int(zp)).reshape(L76, D)
+            e = int(eot[k])
+            for j, r in enumerate((e, max(e - 1, 0), 0)):
+                a, b = h[r], R[k, t, j]
+                res[k, t, j] = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+    m = np.nanmean(res, 0)
+    order = list(range(1, T)) + [0]
+    print('---- LAYER EOT DIAG (board vs fp32) ----')
+    print(f'{"tap":>3} {"onnx node":<12} {"kind":<16} {"eot":>7} {"eot-1":>7} {"row0":>7}')
+    f95 = f90 = None
+    for t in order:
+        nm = names[t]
+        i = order.index(t)
+        kind = 'final' if t == 0 else ('embed' if i == 0 else f'blk{(i - 1) // 2} ' + ('attn+res' if i % 2 else 'mlp+res'))
+        print(f'{t:>3} {nm:<12} {kind:<16} {m[t, 0]:7.4f} {m[t, 1]:7.4f} {m[t, 2]:7.4f}')
+        if f95 is None and m[t, 0] < 0.95:
+            f95 = (nm, kind, round(float(m[t, 0]), 4))
+        if f90 is None and m[t, 0] < 0.90:
+            f90 = (nm, kind, round(float(m[t, 0]), 4))
+    print('first EOT cos < 0.95:', f95)
+    print('first EOT cos < 0.90:', f90)
+    print('---- END LAYER EOT DIAG ----')
+
+
+L76 = 76
+
 if __name__ == '__main__':
     cmd, a = sys.argv[1], sys.argv[2:]
     if cmd == 'prep-vision':
         prep_vision(a[0], a[1], a[2], a[3], float(a[4]), int(a[5]))
     elif cmd == 'prep-text':
         prep_text(a[0], a[1], a[2], a[3], float(a[4]), int(a[5]))
+    elif cmd == 'layers':
+        layers(*a[:4])
     elif cmd == 'decode':
         decode(*a)
     elif cmd == 'latency':
