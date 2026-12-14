@@ -56,6 +56,7 @@ def prep(dataset, outdir, dtype, qs, zp, start, count):
     for i, fn in enumerate(sel):
         im = np.asarray(Image.open(d / "images_640" / fn).convert("RGB"), dtype=np.float32) / 255.0
         x = im.transpose(2, 0, 1)  # CHW
+        x = x - float(__import__("os").environ.get("IN_SHIFT", "0"))  # IN_SHIFT=0.5 for *_shift models
         quant(np.ascontiguousarray(x), dtype, qs, zp).tofile(out / f"input_{i:04d}.dat")
     print(f"prep: wrote {len(sel)} inputs ({dtype}, qs={qs}, zp={zp}) to {out}")
 
@@ -176,7 +177,47 @@ def postprocess(b, s, r, l, t, conf=0.001, maxdet=300):
     return xyxy, sc, c
 
 
+NA = 8400
+
+
+def zoo_layout(params, k, nbytes):
+    """Zoo export: out A = sigmoid scores [80,8400], out B = xywh boxes [4,8400] (640px). Returns (kind, dtype, qs, zp) or None."""
+    kv = params.get(k, {})
+    qs = float(kv.get("qn", "1") or 1)
+    zp = int(float(kv.get("offset", "0") or 0))
+    signed = kv.get("signed", "1") == "1"
+    for bpe in (1, 2, 4):
+        for kind, ch in (("cls", 80), ("box", 4)):
+            if ch * NA * bpe == nbytes:
+                if kv.get("float", "0") == "1" or bpe == 4:
+                    dt = "float32"
+                elif bpe == 2:
+                    dt = "int16" if signed else "uint16"
+                else:
+                    dt = "int8" if signed else "uint8"
+                return kind, dt, qs, zp
+    return None
+
+
+def zoo_dets(raws, params, meta, image_id):
+    parts = {}
+    for k, raw in raws.items():
+        kind, dt, qs, zp = zoo_layout(params, k, len(raw))
+        a = np.frombuffer(raw, dtype=np_dtype(dt)).astype(np.float32)
+        if dt != "float32":
+            a = (a - zp) * qs
+        parts[kind] = a
+    scores = parts["cls"].reshape(80, NA).T          # already sigmoid
+    boxes = parts["box"].reshape(4, NA).T            # cx, cy, w, h in 640 px
+    xyxy, scs, cls = postprocess(boxes, scores, meta["r"], meta["l"], meta["t"])
+    return [{"image_id": image_id, "category_id": CATS[int(c)],
+             "bbox": [float(q[0]), float(q[1]), float(q[2] - q[0]), float(q[3] - q[1])], "score": float(s)}
+            for q, s, c in zip(xyxy, scs, cls)]
+
+
 def image_dets(raws, params, meta, sign, layout, image_id):
+    if len(raws) == 2 and all(zoo_layout(params, k, len(r)) for k, r in raws.items()):
+        return zoo_dets(raws, params, meta, image_id)
     heads = []
     for k, raw in sorted(raws.items()):
         dt, s, h, w, qs, zp = out_layout(params, k, len(raw))
