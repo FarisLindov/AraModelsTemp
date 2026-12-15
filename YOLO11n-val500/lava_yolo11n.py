@@ -57,6 +57,7 @@ def prep(dataset, outdir, dtype, qs, zp, start, count):
         im = np.asarray(Image.open(d / "images_640" / fn).convert("RGB"), dtype=np.float32) / 255.0
         x = im.transpose(2, 0, 1)  # CHW
         x = x - float(__import__("os").environ.get("IN_SHIFT", "0"))  # IN_SHIFT=0.5 for *_shift models
+        x = x * float(__import__("os").environ.get("IN_SCALE", "1"))  # IN_SCALE=0.5 for *_half models
         quant(np.ascontiguousarray(x), dtype, qs, zp).tofile(out / f"input_{i:04d}.dat")
     print(f"prep: wrote {len(sel)} inputs ({dtype}, qs={qs}, zp={zp}) to {out}")
 
