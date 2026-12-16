@@ -147,34 +147,45 @@ def pearson(a, b):
     return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
 
 
-def best_decode(per, kv, ref, got, n=6, top=5):
-    """Layout search with a scale/zero-point invariant score (Pearson on raw ints), then pick the
-    zero-point sign by cosine on the dequantized data."""
-    raws = {r: raw_to_ints(per[r], kv)[0] for r in got[:n]}
+def _norm_rows(x):
+    x = x.astype(np.float64)
+    x = x - x.mean(1, keepdims=True)
+    return x / (np.linalg.norm(x, axis=1, keepdims=True) + 1e-12)
+
+
+def best_decode(per, kv, ref, got, n=10, top=5, max_shift=12):
+    """Search output layout AND image-order shift (vectorized). Score = Pearson on raw ints."""
+    got = got[:n]
+    raws = np.stack([raw_to_ints(per[r], kv)[0] for r in got])
+    nref = len(ref)
+    uniq = len({hashlib.md5(per[r]).hexdigest() for r in got})
+    print(f"  distinct outputs among first {len(got)}: {uniq}")
+    refn = _norm_rows(ref.reshape(nref, -1))
     res = []
     for name, fn in DECODERS.items():
-        c = float(np.mean([pearson(fn(raws[r]), ref[r]) for r in got[:n]]))
-        res.append((c, name))
+        dec = np.stack([fn(raws[a]).reshape(-1) for a in range(len(got))])
+        P = _norm_rows(dec) @ refn.T
+        for sft in range(-max_shift, max_shift + 1):
+            vals = [P[a, r + sft] for a, r in enumerate(got) if 0 <= r + sft < nref]
+            if len(vals) >= 3:
+                res.append((float(np.mean(vals)), name, sft, P))
     res.sort(key=lambda t: -t[0])
-    for c, name in res[:top]:
-        print(f"  layout {name}: mean Pearson(raw, ref) {c:.4f}")
-    pc, name = res[0]
+    for c, name, sft, _ in res[:top]:
+        print(f"  layout {name} shift {sft:+d}: mean Pearson(raw, ref) {c:.4f}")
+    pc, name, shift, P = res[0]
+    print(f"  best-match ref index per output: {[int(np.argmax(P[a])) for a in range(len(got))]}"
+          f" max {[round(float(P[a].max()), 2) for a in range(len(got))]}")
     fn = DECODERS[name]
     has_zp = int(float(kv.get("offset", "0") or 0)) != 0
     best = None
     for sg in ((1, -1) if has_zp else (1,)):
-        c = float(np.mean([metrics(fn(to_float(per[r], kv, sg)), ref[r])[0] for r in got[:n]]))
-        print(f"  layout {name} zp-sign {sg:+d}: mean cosine {c:.4f}")
+        cs = [metrics(fn(to_float(per[r], kv, sg)), ref[r + shift])[0]
+              for r in got if 0 <= r + shift < nref]
+        c = float(np.mean(cs))
+        print(f"  layout {name} shift {shift:+d} zp-sign {sg:+d}: mean cosine {c:.4f}")
         if best is None or c > best[0]:
             best = (c, sg)
-    # linear fit ref ~ a*q + b, to compare against declared qn/offset
-    r0 = got[0]
-    q = fn(raws[r0]).ravel().astype(np.float64)
-    A = np.stack([q, np.ones_like(q)], 1)
-    (a_, b_), *_ = np.linalg.lstsq(A, ref[r0].ravel().astype(np.float64), rcond=None)
-    print(f"  fit ref = {a_:.5f}*q + {b_:.4f}  => qn~{a_:.5f}, zp~{-b_ / a_ if a_ else float('nan'):.1f}"
-          f" | declared qn={kv.get('qn')} offset={kv.get('offset')}")
-    return best[0], best[1], name, pc
+    return best[0], best[1], name, pc, shift
 
 
 def selftest(log, dataset, start, count, state_json):
@@ -184,15 +195,15 @@ def selftest(log, dataset, start, count, state_json):
     if not got:
         Path(state_json).write_text(json.dumps({"rows": [], "cos": -1.0}))
         return
-    ref = load_rows(dataset, "m8_ref", start, count)
+    ref = load_rows(dataset, "m8_ref", start, min(count + 20, PER * 5 - start))
     a = to_float(per[got[0]], kv, 1)
     rr = ref[got[0]]
     print(f"  out0 stats(sign+1): mean {a.mean():.4f} std {a.std():.4f} min {a.min():.4f} max {a.max():.4f}"
           f" | ref0 mean {rr.mean():.4f} std {rr.std():.4f} min {rr.min():.4f} max {rr.max():.4f}")
-    c, s, name, pc = best_decode(per, kv, ref, got)
+    c, s, name, pc, sh = best_decode(per, kv, ref, got)
     Path(state_json).write_text(json.dumps({"rows": [], "cos": pc, "dq_cos": c,
-                                            "state": {"sign": s, "decoder": name}}))
-    print(f"  BEST layout={name} pearson={pc:.4f} dequant cosine={c:.4f} sign={s:+d}")
+                                            "state": {"sign": s, "decoder": name, "shift": sh}}))
+    print(f"  BEST layout={name} shift={sh:+d} pearson={pc:.4f} dequant cosine={c:.4f} sign={s:+d}")
 
 
 def pick(j_chw, j_hwc, out_json):
@@ -213,11 +224,17 @@ def score(log, dataset, start, count, stats_json):
     sp = Path(stats_json)
     st = json.loads(sp.read_text()) if sp.exists() else {"rows": []}
     if "state" not in st:
-        c, s, name, pc = best_decode(per, kv, ref, got)
-        st["state"] = {"sign": s, "decoder": name}
+        c, s, name, pc, sh = best_decode(per, kv, ref, got)
+        st["state"] = {"sign": s, "decoder": name, "shift": sh}
     s, fn = st["state"]["sign"], DECODERS[st["state"]["decoder"]]
+    sh = st["state"].get("shift", 0)
+    total = PER * 5
     for r in got:
-        st["rows"].append(metrics(fn(to_float(per[r], kv, s)), ref[r]))
+        gi = start + r + sh
+        if not (0 <= gi < total):
+            continue
+        refi = load_rows(dataset, "m8_ref", gi, 1)[0]
+        st["rows"].append(metrics(fn(to_float(per[r], kv, s)), refi))
     sp.write_text(json.dumps(st))
     if len(got) != count:
         sys.exit(1)
