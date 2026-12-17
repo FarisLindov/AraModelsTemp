@@ -5,10 +5,10 @@
   analyze LOG NAMES_TXT TAG OUT_JSON [ECHO]           print per-input output statistics, md5 map, base64 dump
   cross   JSON_A JSON_B ...                            compare md5 of the same-named input across runs
 
-Inputs are int8 (zero-point 0). Named cases:
+Inputs are int8, x=(q-zp)*qs with zp=IN_ZP env (default -117). Named cases:
   zeros, const_p10, const_m10, img0, img0_again, img1, img0_half, img0_x2, hot_c0, hot_c5, noise
 """
-import base64, hashlib, json, sys
+import base64, hashlib, json, os, sys
 from pathlib import Path
 import numpy as np
 
@@ -18,20 +18,23 @@ import lava_m8iso as H  # noqa: E402
 C, Hh, W = H.C, H.H, H.W
 
 
-def cases(dataset, qs):
+def cases(dataset, qs, zp=-117):
     x = H.load_rows(dataset, "m7_in", 0, 2)  # float32 [2,256,20,20]
 
     def q(a):
-        return np.clip(np.rint(a / qs), -128, 127).astype(np.int8)
+        return np.clip(np.rint(a / qs + zp), -128, 127).astype(np.int8)
 
-    hot0 = np.zeros((C, Hh, W), np.int8); hot0[0, 0, 0] = 100
-    hot5 = np.zeros((C, Hh, W), np.int8); hot5[5, 10, 10] = 100
+    def full(v):
+        return np.full((C, Hh, W), int(np.clip(v, -128, 127)), np.int8)
+
+    hot0 = full(zp); hot0[0, 0, 0] = min(127, zp + 100)
+    hot5 = full(zp); hot5[5, 10, 10] = min(127, zp + 100)
     rng = np.random.RandomState(1234)
-    noise = np.clip(np.rint(rng.randn(C, Hh, W) * 20), -128, 127).astype(np.int8)
+    noise = np.clip(np.rint(rng.randn(C, Hh, W) * 20 + zp), -128, 127).astype(np.int8)
     return [
-        ("zeros", np.zeros((C, Hh, W), np.int8)),
-        ("const_p10", np.full((C, Hh, W), 10, np.int8)),
-        ("const_m10", np.full((C, Hh, W), -10, np.int8)),
+        ("zeros", full(zp)),
+        ("const_p10", full(zp + 10)),
+        ("const_m10", full(zp - 10)),
         ("img0", q(x[0])),
         ("img0_again", q(x[0])),
         ("img1", q(x[1])),
@@ -40,20 +43,24 @@ def cases(dataset, qs):
         ("hot_c0", hot0),
         ("hot_c5", hot5),
         ("noise", noise),
+        ("img0_x4", q(x[0] * 4.0)),
+        ("img0_x8", q(x[0] * 8.0)),
+        ("img0_qdev_x2", np.clip(np.rint((q(x[0]).astype(np.float32) - zp) * 2 + zp), -128, 127).astype(np.int8)),
+        ("rawzero_q0", np.zeros((C, Hh, W), np.int8)),
     ]
 
 
-def make(dataset, outdir, qs, names_txt, reverse=False):
+def make(dataset, outdir, qs, names_txt, reverse=False, zp=-117):
     out = Path(outdir); out.mkdir(parents=True, exist_ok=True)
     for f in out.glob("input_*.dat"):
         f.unlink()
-    cs = cases(dataset, qs)
+    cs = cases(dataset, qs, zp)
     if reverse:
         cs = cs[::-1]
     for i, (n, a) in enumerate(cs):
         a.reshape(-1).tofile(out / f"input_{i:04d}.dat")  # plain CHW
     Path(names_txt).write_text("\n".join(n for n, _ in cs) + "\n")
-    print(f"make: {len(cs)} probe inputs, qs={qs}, reverse={reverse}: {[n for n, _ in cs]}")
+    print(f"make: {len(cs)} probe inputs, qs={qs}, zp={zp}, reverse={reverse}: {[n for n, _ in cs]}")
 
 
 def analyze(log, names_txt, tag, out_json, echo=False):
@@ -120,7 +127,7 @@ def cross(*jsons):
 
 if __name__ == "__main__":
     c, a = sys.argv[1], sys.argv[2:]
-    if c == "make": make(a[0], a[1], float(a[2]), a[3], len(a) > 4 and a[4] == "reverse")
+    if c == "make": make(a[0], a[1], float(a[2]), a[3], len(a) > 4 and a[4] == "reverse", int(os.environ.get("IN_ZP", "-117")))
     elif c == "analyze": analyze(a[0], a[1], a[2], a[3], len(a) > 4 and a[4] == "echo")
     elif c == "cross": cross(*a)
     else: sys.exit("unknown command " + c)
