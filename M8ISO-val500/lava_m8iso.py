@@ -297,7 +297,10 @@ def probe(log, in_count):
         dt = "int8" if signed else "uint8"
     print("IN_DTYPE=%s" % dt)
     print("IN_QSCALE=%s" % float(kv.get("qn", "1")))
-    print("IN_ZP=%d" % int(float(kv.get("offset", "0") or 0)))
+    # The board PARAM input line does not print the input zero point. The SDK quantizer encodes
+    # this model input as x = (q + 117) * qn (asymmetric, zp = -117), so default to -117 when absent.
+    zp_default = os.environ.get("IN_ZP_DEFAULT", "-117")
+    print("IN_ZP=%d" % int(float(kv["offset"])) if kv.get("offset") not in (None, "") else "IN_ZP=%d" % int(zp_default))
 
 
 if __name__ == "__main__":
