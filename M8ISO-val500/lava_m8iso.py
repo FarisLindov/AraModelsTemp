@@ -4,7 +4,7 @@
   probe    LOG IN_COUNT                     print IN_DTYPE/IN_QSCALE/IN_ZP shell vars
   prep     DATASET OUTDIR DTYPE QSCALE ZP START COUNT     (env IN_LAYOUT=chw|hwc)
   selftest LOG DATASET START COUNT STATE_JSON             search output layouts, write state json
-  pick     JSON_CHW JSON_HWC OUT_JSON                     print IN_LAYOUT=..., copy best state
+  pick     OUT_JSON JSON [JSON ...]                       print IN_LAYOUT=..., copy best state
   score    LOG DATASET START COUNT STATS_JSON             score all images with chosen state
   dump     LOG OUTFILE N                                  save first N raw outputs (int8/16) as npy
   report   DATASET STATS_JSON REPORT NAME LATENCY_TXT
@@ -42,15 +42,19 @@ def prep(dataset, outdir, dtype, qs, zp, start, count):
     for f in out.glob("input_*.dat"):
         f.unlink()
     layout = os.environ.get("IN_LAYOUT", "chw")
+    layout = {"chw": "permCHW", "hwc": "permHWC"}.get(layout, layout)
+    idx = DECODERS[layout](np.arange(N)).ravel().astype(np.int64)  # flat position of each CHW element
     x = load_rows(dataset, "m7_in", start, count)
     for i in range(count):
-        xi = x[i].transpose(1, 2, 0) if layout == "hwc" else x[i]
+        xi = x[i]
         if dtype == "float32":
             q = xi.astype(np.float32)
         else:
             info = np.iinfo(np_dtype(dtype))
             q = np.clip(np.rint(xi / qs + zp), info.min, info.max).astype(np_dtype(dtype))
-        np.ascontiguousarray(q).tofile(out / f"input_{i:04d}.dat")
+        flat = np.empty(N, dtype=q.dtype)
+        flat[idx] = q.ravel()
+        flat.tofile(out / f"input_{i:04d}.dat")
     print(f"prep: {count} inputs ({dtype}, qs={qs}, zp={zp}, layout={layout})")
 
 
@@ -202,15 +206,17 @@ def selftest(log, dataset, start, count, state_json):
           f" | ref0 mean {rr.mean():.4f} std {rr.std():.4f} min {rr.min():.4f} max {rr.max():.4f}")
     c, s, name, pc, sh = best_decode(per, kv, ref, got)
     Path(state_json).write_text(json.dumps({"rows": [], "cos": pc, "dq_cos": c,
+                                            "in_layout": os.environ.get("IN_LAYOUT", "chw"),
                                             "state": {"sign": s, "decoder": name, "shift": sh}}))
     print(f"  BEST layout={name} shift={sh:+d} pearson={pc:.4f} dequant cosine={c:.4f} sign={s:+d}")
 
 
-def pick(j_chw, j_hwc, out_json):
-    a = json.loads(Path(j_chw).read_text()); b = json.loads(Path(j_hwc).read_text())
-    best, layout = (a, "chw") if a.get("cos", -1) >= b.get("cos", -1) else (b, "hwc")
-    print(f"# input chw cos={a.get('cos'):.4f}  hwc cos={b.get('cos'):.4f}")
-    print(f"IN_LAYOUT={layout}")
+def pick(out_json, *jsons):
+    cands = [json.loads(Path(j).read_text()) for j in jsons]
+    for c in cands:
+        print(f"# input layout {c.get('in_layout')}: cos={c.get('cos', -1):.4f}")
+    best = max(cands, key=lambda c: c.get("cos", -1))
+    print(f"IN_LAYOUT={best.get('in_layout', 'chw')}")
     Path(out_json).write_text(json.dumps(best))
     if best.get("cos", -1) < 0.9:
         print("# WARNING: best cosine < 0.9 - decode still wrong, results will be SUSPECT")
@@ -299,7 +305,7 @@ if __name__ == "__main__":
     if c == "prep": prep(a[0], a[1], a[2], float(a[3]), int(a[4]), int(a[5]), int(a[6]))
     elif c == "probe": probe(a[0], a[1])
     elif c == "selftest": selftest(a[0], a[1], int(a[2]), int(a[3]), a[4])
-    elif c == "pick": pick(a[0], a[1], a[2])
+    elif c == "pick": pick(a[0], *a[1:])
     elif c == "score": score(a[0], a[1], int(a[2]), int(a[3]), a[4])
     elif c == "dump": dump(a[0], a[1], int(a[2]))
     elif c == "report": report(*a[:5])
